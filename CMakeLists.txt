@@ -12,7 +12,7 @@ if(MSVC)
         add_compile_options(/O2)
     endif()
 else()
-    add_compile_options(-O3 -Wall -Wextra -mavx2 -mfma)
+    add_compile_options(-O3 -Wall -Wextra -mavx2 -mfma -ffp-contract=off)
 endif()
 
 # Include directories
@@ -46,6 +46,17 @@ add_executable(quillan-cli
     src/main.cpp
 )
 target_link_libraries(quillan-cli PRIVATE quillan)
+
+# Diagnostic tools
+add_executable(safetensors_to_qbin
+    tools/safetensors_to_qbin.cpp
+)
+target_include_directories(safetensors_to_qbin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+add_executable(qbin_inspect
+    tools/qbin_inspect.cpp
+)
+target_include_directories(qbin_inspect PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 # Test Suite
 add_executable(test_engine

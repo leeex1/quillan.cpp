@@ -25,6 +25,8 @@
 #include <utility>
 #include <vector>
 
+#include "quillan.h"
+
 namespace fs = std::filesystem;
 
 struct Json {
@@ -376,6 +378,64 @@ static bool load_safetensors_index(const std::string& path,
     return true;
 }
 
+static Json load_safetensors_config(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) throw std::runtime_error("cannot open input safetensors for metadata: " + path);
+    const uint64_t file_size = static_cast<uint64_t>(f.tellg());
+    if (file_size < 8) throw std::runtime_error("input too small for safetensors metadata");
+    uint64_t header_len64 = 0;
+    f.seekg(0, std::ios::beg);
+    if (!f.read(reinterpret_cast<char*>(&header_len64), 8))
+        throw std::runtime_error("cannot read safetensors metadata header length");
+    const uint64_t header_len = header_len64;
+    if (header_len == 0 || header_len > (64ull << 20) || 8ull + header_len > file_size)
+        throw std::runtime_error("bad safetensors metadata header length");
+    std::vector<char> buf(static_cast<std::size_t>(header_len) + 1, 0);
+    f.seekg(8, std::ios::beg);
+    if (!f.read(buf.data(), static_cast<std::streamsize>(header_len)))
+        throw std::runtime_error("cannot read safetensors metadata JSON");
+    Json root = JsonParser(std::string(buf.data())).parse();
+    const Json* metadata = root.find("__metadata__");
+    if (!metadata || metadata->type != Json::Type::Object)
+        throw std::runtime_error("safetensors __metadata__ object is missing");
+    const Json* cfg_text = metadata->find("quillan_sovereign_config");
+    if (!cfg_text || cfg_text->type != Json::Type::String)
+        throw std::runtime_error("quillan_sovereign_config metadata string is missing");
+    Json cfg = JsonParser(cfg_text->text).parse();
+    if (cfg.type != Json::Type::Object)
+        throw std::runtime_error("quillan_sovereign_config is not a JSON object");
+    return cfg;
+}
+
+static bool json_bool_or(const Json& obj, const std::string& key, bool fallback) {
+    const Json* v = obj.find(key);
+    if (!v || v->type != Json::Type::Bool) return fallback;
+    return v->boolean;
+}
+
+static double json_number_or(const Json& obj, const std::string& key, double fallback) {
+    const Json* v = obj.find(key);
+    if (!v || v->type != Json::Type::Number) return fallback;
+    return v->number;
+}
+
+static int32_t json_i32_or(const Json& obj, const std::string& key, int32_t fallback) {
+    const double v = json_number_or(obj, key, static_cast<double>(fallback));
+    if (v < static_cast<double>(std::numeric_limits<int32_t>::min()) ||
+        v > static_cast<double>(std::numeric_limits<int32_t>::max()) || std::floor(v) != v)
+        return fallback;
+    return static_cast<int32_t>(v);
+}
+
+static int32_t json_i32_value(const Json& value, int32_t fallback) {
+    if (value.type != Json::Type::Number) return fallback;
+    const double v = value.number;
+    if (v < static_cast<double>(std::numeric_limits<int32_t>::min()) ||
+        v > static_cast<double>(std::numeric_limits<int32_t>::max()) || std::floor(v) != v)
+        return fallback;
+    return static_cast<int32_t>(v);
+}
+
 struct Profile {
     std::string key;
     std::string arch_name;
@@ -641,6 +701,30 @@ int main(int argc, char** argv) {
         std::map<std::string, TensorInfo> tensors;
         uint64_t payload_start = 0;
         load_safetensors_index(input_canonical.string(), tensors, payload_start);
+        const Json source_cfg = load_safetensors_config(input_canonical.string());
+        const bool source_use_rht = json_bool_or(source_cfg, "use_rht", true);
+        const bool source_qkv_bias = json_bool_or(source_cfg, "qkv_bias", false);
+        const bool source_tie_embeddings = json_bool_or(source_cfg, "tie_word_embeddings", true);
+        int32_t arch_flags = 0;
+        if (source_qkv_bias) arch_flags |= QLLN_FLAG_QKV_BIAS;
+        if (source_tie_embeddings) arch_flags |= QLLN_FLAG_TIE_EMBEDDINGS;
+        if (source_use_rht) arch_flags |= QLLN_FLAG_USE_RHT;
+
+        const float source_rms_eps = static_cast<float>(json_number_or(source_cfg, "rms_norm_eps", 1e-6));
+        const float source_rope_theta = static_cast<float>(json_number_or(source_cfg, "rope_theta", 1e6));
+        const int32_t source_orig_pos = json_i32_or(source_cfg, "orig_max_position_embeddings", 2097152);
+        const int32_t source_group_size = json_i32_or(source_cfg, "group_size", p.group_size);
+        const int32_t source_attn_planes = json_i32_or(source_cfg, "attn_planes", p.planes);
+        const int32_t source_ffn_planes = json_i32_or(source_cfg, "ffn_planes", p.planes);
+        std::vector<int32_t> source_moe_indices(64, -1);
+        int source_moe_count = 0;
+        const Json* moe_j = source_cfg.find("moe_layer_indices");
+        if (moe_j && moe_j->type == Json::Type::Array) {
+            for (std::size_t i = 0; i < moe_j->array.size() && i < source_moe_indices.size(); ++i) {
+                const int32_t idx = json_i32_value(moe_j->array[i], -1);
+                if (idx >= 0 && idx < p.layers) source_moe_indices[source_moe_count++] = idx;
+            }
+        }
 
         auto require = [&](const std::string& name) -> const TensorInfo& {
             auto it = tensors.find(name);
@@ -740,16 +824,16 @@ int main(int argc, char** argv) {
         write_i32(fo, p.head_dim);
         write_i32(fo, p.heads);
         write_i32(fo, p.kv_heads);
-        write_i32(fo, p.layers);
-        write_i32(fo, p.planes);
-        write_i32(fo, p.planes);
-        write_i32(fo, p.group_size);
+        write_i32(fo, source_moe_count);
+        write_i32(fo, source_attn_planes);
+        write_i32(fo, source_ffn_planes);
+        write_i32(fo, source_group_size);
         write_i32(fo, 1);
-        write_i32(fo, 2);
-        for (int i = 0; i < 64; ++i) write_i32(fo, i < p.layers ? i : -1);
-        write_f32(fo, 1e-6f);
-        write_f32(fo, 1e6f);
-        write_i32(fo, 2097152);
+        write_i32(fo, arch_flags);
+        for (int i = 0; i < 64; ++i) write_i32(fo, source_moe_indices[i]);
+        write_f32(fo, source_rms_eps);
+        write_f32(fo, source_rope_theta);
+        write_i32(fo, source_orig_pos);
         write_cstr64(fo, p.arch_name);
 
         write_u32(fo, static_cast<uint32_t>(out_tensors.size()));
@@ -793,6 +877,14 @@ int main(int argc, char** argv) {
         std::cout << "output=" << out.string() << "\n";
         std::cout << "profile=" << p.key << "\n";
         std::cout << "donor=" << donor_name << "\n";
+        std::cout << "source_use_rht=" << (source_use_rht ? "true" : "false") << "\n";
+        std::cout << "source_qkv_bias=" << (source_qkv_bias ? "true" : "false") << "\n";
+        std::cout << "source_tie_embeddings=" << (source_tie_embeddings ? "true" : "false") << "\n";
+        std::cout << "arch_flags=" << arch_flags << "\n";
+        std::cout << "source_rope_theta=" << source_rope_theta << "\n";
+        std::cout << "source_orig_pos=" << source_orig_pos << "\n";
+        std::cout << "source_rms_eps=" << source_rms_eps << "\n";
+        std::cout << "source_moe_layers=" << source_moe_count << "\n";
         std::size_t mapped_count = 0;
         for (int64_t d : remap) if (d >= 0) ++mapped_count;
         std::cout << "token_mapping_mapped=" << mapped_count << "\n";

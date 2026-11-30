@@ -129,6 +129,16 @@ struct quillan_state {
     // v2 per-layer GQA KV cache: [num_kv_heads * head_dim] per token
     std::vector<std::vector<float>> layer_k;
     std::vector<std::vector<float>> layer_v;
+
+    // Diagnostic-only: final post-norm state and tied-head logits from the most
+    // recent v2 forward.
+    std::vector<float> layer0_token_hidden; // [runtime_max_seq_len, hidden_dim]
+    bool capture_layer0_trace = false;
+    int32_t layer0_trace_fpt = 0;
+    std::vector<float> layer0_trace;
+    std::vector<std::vector<float>> layer_hidden;
+    std::vector<float> last_hidden;
+    std::vector<float> last_logits;
 };
 
 // ----------------------------------------------------------------------------
@@ -382,10 +392,31 @@ static void qlln_packed_matvec(const PackedLinearView& L, const float* x, float*
                                std::vector<float>& rht_tmp, std::vector<float>& acc_tmp) {
     const int in = L.in_dim;
     const int out = L.out_dim;
-    const float* xv = x;
+
+    // Python PackedBitLinear.forward() applies W1.58A8 activation quantization
+    // before the main matmul: per-row amax scale = max(|x|)/127 with eps=1e-5,
+    // q = round(x/scale) clamped to [-128,127], x_q = q*scale. torch.round()
+    // uses ties-to-even, so std::nearbyint() is the exact C++ counterpart.
+    static thread_local std::vector<float> xq;
+    xq.assign((size_t)in, 0.0f);
+    float amax = 0.0f;
+    for (int c = 0; c < in; ++c) {
+        const float a = std::fabs(x[c]);
+        if (a > amax) amax = a;
+    }
+    constexpr float act_eps = 1e-5f;
+    const float scale = std::max(amax, act_eps) / 127.0f;
+    for (int c = 0; c < in; ++c) {
+        float q = std::nearbyint(x[c] / scale);
+        if (q < -128.0f) q = -128.0f;
+        else if (q > 127.0f) q = 127.0f;
+        xq[(size_t)c] = q * scale;
+    }
+
+    const float* xv = xq.data();
     if (L.use_rht) {
         rht_tmp.resize((size_t)in);
-        qlln_apply_rht32(x, rht_tmp.data(), in);
+        qlln_apply_rht32(xq.data(), rht_tmp.data(), in);
         xv = rht_tmp.data();
     }
 
@@ -456,6 +487,31 @@ static int32_t qlln_tied_argmax(const float* h, const SovereignWeights& sw,
         if (acc > best) { best = acc; best_tok = v; }
     }
     return best_tok;
+}
+
+// Diagnostic helper: materialize the full tied-head logit vector. The Python
+// reference uses F.linear(h, dequant(embedding)); this is the same dot product
+// with scale applied per embedding row.
+static void qlln_tied_logits(const float* h, const SovereignWeights& sw,
+                             int32_t vocab, int32_t dim, std::vector<float>& out) {
+    out.assign((size_t)vocab, 0.0f);
+    if (!sw.emb_i8 || !sw.emb_scale || vocab <= 0 || dim <= 0) return;
+    for (int32_t v = 0; v < vocab; ++v) {
+        const int8_t* row = sw.emb_i8 + (size_t)v * (size_t)dim;
+        const float scale = qlln_half_to_float(sw.emb_scale[v]);
+        float acc = 0.0f;
+        for (int32_t d = 0; d < dim; ++d) acc += (float)row[d] * h[d];
+        out[(size_t)v] = acc * scale;
+    }
+}
+
+static int32_t qlln_argmax_logits(const std::vector<float>& logits) {
+    if (logits.empty()) return 0;
+    size_t best = 0;
+    for (size_t i = 1; i < logits.size(); ++i) {
+        if (logits[i] > logits[best]) best = i;
+    }
+    return (int32_t)best;
 }
 
 // NTK-aware RoPE in the interleaved half-split convention of the Python model.
@@ -858,6 +914,8 @@ quillan_state* quillan_state_create(const quillan_model* model) {
         const size_t cache_bytes = (size_t)max_seq * kv_dim;
         state->layer_k.resize(model->sw->layers.size(), std::vector<float>(cache_bytes, 0.0f));
         state->layer_v.resize(model->sw->layers.size(), std::vector<float>(cache_bytes, 0.0f));
+        state->layer_hidden.resize(model->sw->layers.size(), std::vector<float>((size_t)model->config.hidden_dim, 0.0f));
+        state->layer0_token_hidden.assign((size_t)max_seq * (size_t)model->config.hidden_dim, 0.0f);
     }
 
     return state.release();
@@ -870,11 +928,110 @@ void quillan_state_reset(quillan_state* state) {
         std::fill(state->prism_state.begin(), state->prism_state.end(), 0.0f);
         for (auto& v : state->layer_k) std::fill(v.begin(), v.end(), 0.0f);
         for (auto& v : state->layer_v) std::fill(v.begin(), v.end(), 0.0f);
+        for (auto& v : state->layer_hidden) std::fill(v.begin(), v.end(), 0.0f);
+        std::fill(state->layer0_token_hidden.begin(), state->layer0_token_hidden.end(), 0.0f);
+        std::fill(state->layer0_trace.begin(), state->layer0_trace.end(), 0.0f);
+        state->last_hidden.clear();
+        state->last_logits.clear();
     }
 }
 
 void quillan_state_free(quillan_state* state) {
     if (state) delete state;
+}
+
+static int32_t qlln_layer0_trace_fpt(const quillan_model* model) {
+    if (!model || !model->sw) return 0;
+    const int h = model->config.hidden_dim;
+    const int f = model->config.ffn_dim;
+    const int heads = model->sw->num_heads;
+    const int kv_heads = model->sw->num_kv_heads;
+    const int hd = model->sw->head_dim;
+    const int q = heads * hd;
+    const int kv = kv_heads * hd;
+    const int scores = heads * model->config.max_seq_len;
+    // embed, norm, q, k, v, q_rope, k_rope, scores, weights, context,
+    // o_proj, attn_residual, post_norm, gate, up, down, ffn_residual
+    return 2 * h + q + 2 * kv + q + kv + 2 * scores + q + 2 * h + h + 2 * f + h + h;
+}
+
+void quillan_state_set_layer0_trace(const quillan_model* model,
+                                    quillan_state* state,
+                                    bool enable) {
+    if (!state) return;
+    state->capture_layer0_trace = enable;
+    state->layer0_trace_fpt = enable ? qlln_layer0_trace_fpt(model) : 0;
+    if (enable && state->layer0_trace_fpt > 0 && model) {
+        state->layer0_trace.assign(
+            (size_t)model->config.max_seq_len * (size_t)state->layer0_trace_fpt, 0.0f);
+    } else {
+        state->layer0_trace.clear();
+    }
+}
+
+int32_t quillan_model_get_layer0_trace(const quillan_model* model,
+                                       const quillan_state* state,
+                                       float* out,
+                                       int32_t cap) {
+    if (!model || !state || !out || cap < 0) return -1;
+    const int32_t want = state->layer0_trace_fpt * model->config.max_seq_len;
+    if (want <= 0 || (int32_t)state->layer0_trace.size() != want) return -2;
+    if (cap < want) return -3;
+    std::copy(state->layer0_trace.begin(), state->layer0_trace.end(), out);
+    return want;
+}
+
+int32_t quillan_model_get_layer0_token_hidden(const quillan_model* model,
+                                              const quillan_state* state,
+                                              float* out,
+                                              int32_t cap) {
+    if (!model || !state || !out || cap < 0) return -1;
+    const int32_t dim = model->config.hidden_dim;
+    const int32_t tokens = model->config.max_seq_len;
+    if (dim <= 0 || tokens <= 0 ||
+        state->layer0_token_hidden.size() != (size_t)tokens * (size_t)dim) return -2;
+    if (cap < tokens * dim) return -3;
+    std::copy(state->layer0_token_hidden.begin(), state->layer0_token_hidden.end(), out);
+    return tokens * dim;
+}
+
+int32_t quillan_model_get_layer_hidden(const quillan_model* model,
+                                       const quillan_state* state,
+                                       int32_t layer,
+                                       float* out,
+                                       int32_t cap) {
+    if (!model || !state || !out || cap < 0 || layer < 0) return -1;
+    const int32_t dim = model->config.hidden_dim;
+    if (dim <= 0 || static_cast<size_t>(layer) >= state->layer_hidden.size()) return -2;
+    if (state->layer_hidden[static_cast<size_t>(layer)].size() != (size_t)dim) return -2;
+    if (cap < dim) return -3;
+    std::copy(state->layer_hidden[static_cast<size_t>(layer)].begin(),
+              state->layer_hidden[static_cast<size_t>(layer)].end(), out);
+    return dim;
+}
+
+int32_t quillan_model_get_last_hidden(const quillan_model* model,
+                                      const quillan_state* state,
+                                      float* out,
+                                      int32_t cap) {
+    if (!model || !state || !out || cap < 0) return -1;
+    const int32_t dim = model->config.hidden_dim;
+    if (dim <= 0 || state->last_hidden.size() != (size_t)dim) return -2;
+    if (cap < dim) return -3;
+    std::copy(state->last_hidden.begin(), state->last_hidden.end(), out);
+    return dim;
+}
+
+int32_t quillan_model_get_last_logits(const quillan_model* model,
+                                      const quillan_state* state,
+                                      float* out,
+                                      int32_t cap) {
+    if (!model || !state || !out || cap < 0) return -1;
+    const int32_t vocab = model->config.vocab_size;
+    if (vocab <= 0 || state->last_logits.size() != (size_t)vocab) return -2;
+    if (cap < vocab) return -3;
+    std::copy(state->last_logits.begin(), state->last_logits.end(), out);
+    return vocab;
 }
 
 // ----------------------------------------------------------------------------
@@ -904,7 +1061,34 @@ static int32_t qlln_sovereign_forward(quillan_model* model, quillan_state* state
     std::vector<float> ff1((size_t)cfg.ffn_dim), ff2((size_t)cfg.ffn_dim);
     std::vector<float> rht, acc, logits;
 
+    const bool trace0 = state->capture_layer0_trace && state->layer0_trace_fpt > 0 &&
+                        pos >= 0 && pos < cfg.max_seq_len;
+    const size_t tbase = trace0 ? (size_t)pos * (size_t)state->layer0_trace_fpt : 0;
+    const int score_slots = sw.num_heads * cfg.max_seq_len;
+    int o = 0;
+    const int o_embed = o; o += h;
+    const int o_norm = o; o += h;
+    const int o_q = o; o += q_dim;
+    const int o_k = o; o += kv_dim;
+    const int o_v = o; o += kv_dim;
+    const int o_qrope = o; o += q_dim;
+    const int o_krope = o; o += kv_dim;
+    const int o_scores = o; o += score_slots;
+    const int o_weights = o; o += score_slots;
+    const int o_context = o; o += q_dim;
+    const int o_oproj = o; o += h;
+    const int o_resattn = o; o += h;
+    const int o_postnorm = o; o += h;
+    const int o_gate = o; o += cfg.ffn_dim;
+    const int o_up = o; o += cfg.ffn_dim;
+    const int o_down = o; o += h;
+    const int o_resffn = o; o += h;
+    auto trace_copy = [&](int off, const float* src, int n) {
+        if (trace0) std::copy(src, src + n, state->layer0_trace.begin() + (size_t)(tbase + off));
+    };
+
     qlln_embed_row(sw, input_token, x.data(), h);
+    if (trace0 && sw.layers.size() > 0) trace_copy(o_embed, x.data(), h);
 
     for (size_t li = 0; li < sw.layers.size(); ++li) {
         const SovereignLayerView& L = sw.layers[li];
@@ -914,11 +1098,21 @@ static int32_t qlln_sovereign_forward(quillan_model* model, quillan_state* state
         qlln_packed_matvec(L.q, xn.data(), q.data(), rht, acc);
         qlln_packed_matvec(L.k, xn.data(), k.data(), rht, acc);
         qlln_packed_matvec(L.v, xn.data(), v.data(), rht, acc);
+        if (trace0 && li == 0) {
+            trace_copy(o_norm, xn.data(), h);
+            trace_copy(o_q, q.data(), q_dim);
+            trace_copy(o_k, k.data(), kv_dim);
+            trace_copy(o_v, v.data(), kv_dim);
+        }
 
         for (int head = 0; head < sw.num_heads; ++head)
             qlln_rope(q.data() + (size_t)head * sw.head_dim, sw.head_dim, pos, sw.rope_theta, sw.arch.orig_max_pos);
         for (int head = 0; head < sw.num_kv_heads; ++head)
             qlln_rope(k.data() + (size_t)head * sw.head_dim, sw.head_dim, pos, sw.rope_theta, sw.arch.orig_max_pos);
+        if (trace0 && li == 0) {
+            trace_copy(o_qrope, q.data(), q_dim);
+            trace_copy(o_krope, k.data(), kv_dim);
+        }
 
         float* kc = state->layer_k[li].data() + (size_t)pos * (size_t)kv_dim;
         float* vc = state->layer_v[li].data() + (size_t)pos * (size_t)kv_dim;
@@ -940,6 +1134,9 @@ static int32_t qlln_sovereign_forward(quillan_model* model, quillan_state* state
                 for (int d = 0; d < sw.head_dim; ++d) s += qh_ptr[d] * kt[d];
                 s *= inv_sqrt_hd;
                 logits[(size_t)t] = s;
+                if (trace0 && li == 0) {
+                    state->layer0_trace[(size_t)(tbase + o_scores + qh * cfg.max_seq_len + t)] = s;
+                }
                 if (s > max_logit) max_logit = s;
             }
             float z = 0.0f;
@@ -951,28 +1148,50 @@ static int32_t qlln_sovereign_forward(quillan_model* model, quillan_state* state
             std::fill(out_head, out_head + sw.head_dim, 0.0f);
             for (int t = 0; t < n_ctx; ++t) {
                 const float p = logits[(size_t)t] * inv_z;
+                if (trace0 && li == 0) {
+                    state->layer0_trace[(size_t)(tbase + o_weights + qh * cfg.max_seq_len + t)] = p;
+                }
                 const float* vt = state->layer_v[li].data() + (size_t)(t_begin + t) * (size_t)kv_dim
                                   + (size_t)kvh * sw.head_dim;
                 for (int d = 0; d < sw.head_dim; ++d) out_head[d] += p * vt[d];
             }
         }
         qlln_packed_matvec(L.o, qout.data(), out.data(), rht, acc);
+        if (trace0 && li == 0) {
+            trace_copy(o_context, qout.data(), q_dim);
+            trace_copy(o_oproj, out.data(), h);
+        }
         for (int d = 0; d < h; ++d) x[(size_t)d] += out[(size_t)d];
+        if (trace0 && li == 0) trace_copy(o_resattn, x.data(), h);
 
         // --- SwiGLU FFN block (Council MoE is zero-gated at t=0 -> identity) ---
         qlln_rmsnorm(x.data(), L.post_norm, xn.data(), h, sw.rms_eps);
         qlln_packed_matvec(L.gate, xn.data(), ff1.data(), rht, acc);
         qlln_packed_matvec(L.up, xn.data(), ff2.data(), rht, acc);
+        if (trace0 && li == 0) {
+            trace_copy(o_postnorm, xn.data(), h);
+            trace_copy(o_gate, ff1.data(), cfg.ffn_dim);
+            trace_copy(o_up, ff2.data(), cfg.ffn_dim);
+        }
         for (int d = 0; d < cfg.ffn_dim; ++d) {
             const float g = ff1[(size_t)d];
             ff1[(size_t)d] = (g / (1.0f + std::exp(-g))) * ff2[(size_t)d];
         }
         qlln_packed_matvec(L.down, ff1.data(), out.data(), rht, acc);
+        if (trace0 && li == 0) trace_copy(o_down, out.data(), h);
         for (int d = 0; d < h; ++d) x[(size_t)d] += out[(size_t)d];
+        if (trace0 && li == 0) trace_copy(o_resffn, x.data(), h);
+        if (li < state->layer_hidden.size()) state->layer_hidden[li].assign(x.begin(), x.end());
+        if (li == 0 && pos >= 0 && pos < cfg.max_seq_len) {
+            std::copy(x.begin(), x.end(),
+                      state->layer0_token_hidden.begin() + (size_t)pos * (size_t)h);
+        }
     }
 
     qlln_rmsnorm(x.data(), sw.final_norm, xn.data(), h, sw.rms_eps);
-    const int32_t next = qlln_tied_argmax(xn.data(), sw, cfg.vocab_size, h);
+    state->last_hidden.assign(xn.begin(), xn.end());
+    qlln_tied_logits(xn.data(), sw, cfg.vocab_size, h, state->last_logits);
+    const int32_t next = qlln_argmax_logits(state->last_logits);
 
     state->current_seq_len = pos + 1;
     if (out_telem) {

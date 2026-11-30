@@ -109,6 +109,12 @@ int main(int argc, char** argv) {
               << "arch.planes_attn=" << arch.num_planes_attn << "\n"
               << "arch.planes_ffn=" << arch.num_planes_ffn << "\n"
               << "arch.flags=" << arch.flags << "\n"
+              << "arch.rht=" << ((arch.flags & QLLN_FLAG_USE_RHT) ? "on" : "off") << "\n"
+              << "arch.qkv_bias=" << ((arch.flags & QLLN_FLAG_QKV_BIAS) ? "on" : "off") << "\n"
+              << "arch.tie_embeddings=" << ((arch.flags & QLLN_FLAG_TIE_EMBEDDINGS) ? "on" : "off") << "\n"
+              << "arch.rms_norm_eps=" << arch.rms_norm_eps << "\n"
+              << "arch.rope_theta=" << arch.rope_theta << "\n"
+              << "arch.orig_max_pos=" << arch.orig_max_pos << "\n"
               << "sections=" << section_count << "\n";
 
     const std::uint64_t payload_start = 428ull + static_cast<std::uint64_t>(section_count) * sizeof(quillan_tensor_section);

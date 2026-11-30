@@ -180,6 +180,61 @@ QUILLAN_API quillan_state* quillan_state_create(const quillan_model* model);
 QUILLAN_API void quillan_state_reset(quillan_state* state);
 QUILLAN_API void quillan_state_free(quillan_state* state);
 
+// Enable bounded layer-0 intermediate capture before the next forward replay.
+QUILLAN_API void quillan_state_set_layer0_trace(
+    const quillan_model* model,
+    quillan_state* state,
+    bool enable
+);
+
+// Copy captured layer-0 trace. Returns float count on success, negative on error.
+QUILLAN_API int32_t quillan_model_get_layer0_trace(
+    const quillan_model* model,
+    const quillan_state* state,
+    float* out,
+    int32_t cap
+);
+
+// Copy layer-0 post-residual hidden states for every consumed prompt token.
+// Returns float count (runtime_max_seq_len * hidden_dim) on success.
+QUILLAN_API int32_t quillan_model_get_layer0_token_hidden(
+    const quillan_model* model,
+    const quillan_state* state,
+    float* out,
+    int32_t cap
+);
+
+// Copy one per-layer post-residual hidden state produced by the most recent
+// v2 native forward. Returns hidden_dim on success, or a negative error code:
+// -1 invalid arguments, -2 no captured layer state, -3 capacity too small.
+QUILLAN_API int32_t quillan_model_get_layer_hidden(
+    const quillan_model* model,
+    const quillan_state* state,
+    int32_t layer,
+    float* out,
+    int32_t cap
+);
+
+// Copy the final post-norm hidden state produced by the most recent v2 native
+// forward step. Returns hidden_dim on success, or a negative error code:
+// -1 invalid arguments, -2 no native hidden state captured, -3 capacity too small.
+QUILLAN_API int32_t quillan_model_get_last_hidden(
+    const quillan_model* model,
+    const quillan_state* state,
+    float* out,
+    int32_t cap
+);
+
+// Copy the final logits produced by the most recent v2 native forward step.
+// Returns the logit count (vocab size) on success, or a negative error code:
+// -1 invalid arguments, -2 no native logits captured, -3 output capacity too small.
+QUILLAN_API int32_t quillan_model_get_last_logits(
+    const quillan_model* model,
+    const quillan_state* state,
+    float* out,
+    int32_t cap
+);
+
 // Single token deliberation step
 QUILLAN_API int32_t quillan_deliberate_step(
     quillan_model* model,
